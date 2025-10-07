@@ -1,0 +1,1819 @@
+// Core React and Firebase Imports
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, updateDoc, onSnapshot, setLogLevel } from 'firebase/firestore';
+
+// --- Global Setup (Mandatory Firebase Variables) ---
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// Initialize Firebase App
+const app = initializeApp(firebaseConfig);
+const db = getFirestore(app);
+const auth = getAuth(app);
+// Set debug level for troubleshooting Firestore issues
+setLogLevel('debug'); 
+
+// --- Configuration Constants ---
+
+// Brand Colors
+const COLORS = {
+  NAVY: '#000d6b',
+  PURPLE: '#9c19e0',
+  PINK: '#ff5da2',
+  LIGHT_BG: '#f8f9fa',
+  DARK_TEXT: '#1f2937',
+};
+
+// Subscription Tiers
+const SUBSCRIPTION_TIERS = {
+  Starter: {
+    monthlyFee: 30,
+    documentLimit: 100,
+    overageFee: 1.00,
+    color: 'border-purple-600',
+    bgColor: 'bg-purple-100',
+    buttonColor: 'bg-purple-600',
+  },
+  Pro: {
+    monthlyFee: 75,
+    documentLimit: 500,
+    overageFee: 0.50,
+    color: 'border-pink-500',
+    bgColor: 'bg-pink-100',
+    buttonColor: 'bg-pink-500',
+  },
+  Enterprise: {
+    monthlyFee: 150,
+    documentLimit: 2000,
+    overageFee: 0.25,
+    color: 'border-navy-600',
+    bgColor: 'bg-indigo-100',
+    buttonColor: 'bg-indigo-600',
+  },
+};
+
+const FOLDERS = ['Client_Data', 'Import', 'INV.CRN', 'Other', 'Statements'];
+
+// --- Helper Functions ---
+
+const createCsvBlob = (data, filename) => {
+  const blob = new Blob([data], { type: 'text/csv' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+};
+
+const formatCurrency = (amount) => `£${amount.toFixed(2)}`;
+
+// Generates a simple ID for suppliers
+const generateId = () => crypto.randomUUID();
+
+// Converts an array of objects to a CSV string
+const arrayToCsv = (data) => {
+  if (data.length === 0) return '';
+  const headers = Object.keys(data[0]);
+  const csvRows = [
+    headers.join(','),
+    ...data.map(row => headers.map(header => {
+      const value = row[header];
+      // Basic quoting for values that might contain commas
+      return `"${String(value).replace(/"/g, '""')}"`;
+    }).join(','))
+  ];
+  return csvRows.join('\n');
+};
+
+// --- Components ---
+
+/**
+ * Reusable modal for alerts and confirmations (like the paywall).
+ */
+const Modal = ({ title, message, isOpen, onClose, onConfirm, isConfirming = false }) => {
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-60 p-4">
+      <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full p-6 transform transition-all duration-300 scale-100">
+        <h3 className="text-2xl font-bold mb-4" style={{ color: COLORS.NAVY }}>{title}</h3>
+        <p className="text-gray-700 mb-6">{message}</p>
+        <div className="flex justify-end space-x-4">
+          <button
+            onClick={onClose}
+            className="px-6 py-2 rounded-full text-gray-700 font-medium hover:bg-gray-100 transition-colors"
+          >
+            {isConfirming ? 'Cancel' : 'Close'}
+          </button>
+          {isConfirming && (
+            <button
+              onClick={onConfirm}
+              className="px-6 py-2 rounded-full text-white font-bold transition-opacity"
+              style={{ background: COLORS.PURPLE }}
+            >
+              Confirm Payment
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Displays the list of files for the currently selected folder.
+ */
+const FileList = ({ files, selectedFolder, handleDownload }) => {
+  const currentFiles = useMemo(() => files.filter(f => f.folder === selectedFolder), [files, selectedFolder]);
+
+  return (
+    <div className="mt-6">
+      <h3 className="text-2xl font-bold mb-4" style={{ color: COLORS.NAVY }}>{selectedFolder} Contents</h3>
+      {currentFiles.length === 0 ? (
+        <p className="text-gray-500 italic">This folder is empty.</p>
+      ) : (
+        <div className="bg-white p-4 rounded-xl shadow-inner max-h-96 overflow-y-auto">
+          {currentFiles.map(file => (
+            <div
+              key={file.id}
+              className="flex justify-between items-center p-3 border-b last:border-b-0 hover:bg-gray-50 transition-colors"
+            >
+              <div className="flex items-center space-x-3 truncate">
+                {/* File Icon */}
+                <svg className="w-5 h-5" style={{ color: COLORS.PURPLE }} fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path>
+                </svg>
+                {/* File Name and Metadata */}
+                <span className="font-medium text-gray-700 truncate">{file.name}</span>
+                <span className="text-xs text-gray-400">
+                  {file.type === 'csv-data' && Array.isArray(file.data) && file.data.length > 0 ? ` (${file.data.length} records)` : ` (${file.size} KB)`}
+                </span>
+              </div>
+              <button
+                onClick={() => handleDownload(file)}
+                className="flex items-center text-sm font-medium px-3 py-1 rounded-full text-white transition-opacity"
+                style={{ background: COLORS.NAVY }}
+              >
+                <svg className="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                </svg>
+                Download
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+/**
+ * Handles initial user registration before accessing the dashboard.
+ */
+const RegistrationPage = ({ userId, handleRegister }) => {
+  const [formData, setFormData] = useState({
+    name: '',
+    businessName: '',
+    address: '',
+    businessType: '',
+    role: 'Independent business',
+    accountingSoftware: 'Other',
+  });
+
+  const handleChange = (e) => {
+    const { name, value } = e.target;
+    setFormData(prev => ({ ...prev, [name]: value }));
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (Object.values(formData).every(val => val.trim() !== '')) {
+      handleRegister(formData);
+    } else {
+      // Using console error as alert/confirm are disabled
+      console.error('Please fill out all fields.');
+    }
+  };
+
+  const InputField = ({ label, name, type = 'text' }) => (
+    <div className="flex flex-col mb-4">
+      <label className="text-sm font-semibold mb-1" style={{ color: COLORS.NAVY }}>{label}</label>
+      <input
+        type={type}
+        name={name}
+        value={formData[name]}
+        onChange={handleChange}
+        className="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2"
+        style={{ borderColor: COLORS.PURPLE, outlineColor: COLORS.PURPLE }}
+        required
+      />
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen flex items-start justify-center pt-12" style={{ backgroundColor: COLORS.LIGHT_BG }}>
+      <div className="w-full max-w-2xl bg-white p-8 rounded-2xl shadow-xl">
+        <h2 className="text-3xl font-extrabold mb-6 text-center" style={{ color: COLORS.NAVY }}>
+          Welcome! Complete Your Account Setup
+        </h2>
+        <p className="text-center text-gray-600 mb-8">
+          This information will be used to automatically generate your dedicated Client Profile document.
+        </p>
+
+        <form onSubmit={handleSubmit}>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6">
+            <InputField label="Your Name" name="name" />
+            <InputField label="Business Name" name="businessName" />
+          </div>
+          <InputField label="Address" name="address" />
+          
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-x-6">
+            <div className="flex flex-col mb-4">
+              <label className="text-sm font-semibold mb-1" style={{ color: COLORS.NAVY }}>Type of Business</label>
+              <select
+                name="businessType"
+                value={formData.businessType}
+                onChange={handleChange}
+                className="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2"
+                style={{ borderColor: COLORS.PURPLE, outlineColor: COLORS.PURPLE }}
+                required
+              >
+                <option value="" disabled>Select Type</option>
+                <option>Retail/E-commerce</option>
+                <option>Service-Based</option>
+                <option>Manufacturing</option>
+                <option>Tech/Software</option>
+                <option>Other</option>
+              </select>
+            </div>
+
+            <div className="flex flex-col mb-4">
+              <label className="text-sm font-semibold mb-1" style={{ color: COLORS.NAVY }}>Role</label>
+              <select
+                name="role"
+                value={formData.role}
+                onChange={handleChange}
+                className="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2"
+                style={{ borderColor: COLORS.PURPLE, outlineColor: COLORS.PURPLE }}
+                required
+              >
+                <option value="Independent business">Independent business</option>
+                <option value="Accountant">Accountant</option>
+              </select>
+            </div>
+            
+            <div className="flex flex-col mb-4">
+              <label className="text-sm font-semibold mb-1" style={{ color: COLORS.NAVY }}>Accounting Software</label>
+              <select
+                name="accountingSoftware"
+                value={formData.accountingSoftware}
+                onChange={handleChange}
+                className="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2"
+                style={{ borderColor: COLORS.PURPLE, outlineColor: COLORS.PURPLE }}
+                required
+              >
+                <option value="Other">Other</option>
+                <option>Xero</option>
+                <option>QuickBooks</option>
+                <option>Sage</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="mt-8 text-center">
+            <button
+              type="submit"
+              className="w-full max-w-sm py-3 px-6 text-white font-bold rounded-full shadow-lg transition-opacity hover:opacity-90"
+              style={{ background: `linear-gradient(to right, ${COLORS.PINK}, #ec3e91)` }}
+            >
+              Start My Secure Vault
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Handles the editing of the user's profile information.
+ */
+const ProfileManagementPage = ({ profileData, updateProfile, navigate }) => {
+  const [formData, setFormData] = useState(profileData);
+  const [isSaving, setIsSaving] = useState(false);
+
+  // Sync internal state if profileData changes externally (though it shouldn't often here)
+  useEffect(() => {
+    setFormData(profileData);
+  }, [profileData]);
+
+  const handleChange = (e) => {
+    const { name, value } = e.target;
+    setFormData(prev => ({ ...prev, [name]: value }));
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setIsSaving(true);
+    try {
+      await updateProfile(formData);
+      navigate('dashboard');
+    } catch (error) {
+      console.error("Error saving profile:", error);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+  
+  const InputField = ({ label, name, type = 'text', readOnly = false }) => (
+    <div className="flex flex-col mb-4">
+      <label className="text-sm font-semibold mb-1" style={{ color: COLORS.NAVY }}>{label}</label>
+      <input
+        type={type}
+        name={name}
+        value={formData[name] || ''}
+        onChange={handleChange}
+        className={`px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 ${readOnly ? 'bg-gray-50' : ''}`}
+        style={{ borderColor: COLORS.PURPLE, outlineColor: COLORS.PURPLE }}
+        readOnly={readOnly}
+        required
+      />
+    </div>
+  );
+
+  return (
+    <div className="p-6 md:p-10 max-w-4xl mx-auto" style={{ backgroundColor: COLORS.LIGHT_BG }}>
+      <h2 className="text-3xl font-extrabold mb-8" style={{ color: COLORS.NAVY }}>
+        Edit Client Profile
+      </h2>
+
+      <form onSubmit={handleSubmit} className="bg-white p-6 md:p-8 rounded-2xl shadow-xl">
+        <h3 className="text-xl font-bold mb-6" style={{ color: COLORS.PURPLE }}>Personal & Business Details</h3>
+        
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6">
+          <InputField label="Your Name" name="name" />
+          <InputField label="Business Name" name="businessName" />
+        </div>
+        <InputField label="Address" name="address" />
+        
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-x-6">
+          <div className="flex flex-col mb-4">
+            <label className="text-sm font-semibold mb-1" style={{ color: COLORS.NAVY }}>Type of Business</label>
+            <select
+              name="businessType"
+              value={formData.businessType || ''}
+              onChange={handleChange}
+              className="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2"
+              style={{ borderColor: COLORS.PURPLE, outlineColor: COLORS.PURPLE }}
+              required
+            >
+              <option>Retail/E-commerce</option>
+              <option>Service-Based</option>
+              <option>Manufacturing</option>
+              <option>Tech/Software</option>
+              <option>Other</option>
+            </select>
+          </div>
+
+          <div className="flex flex-col mb-4">
+            <label className="text-sm font-semibold mb-1" style={{ color: COLORS.NAVY }}>Role</label>
+            <select
+              name="role"
+              value={formData.role || 'Independent business'}
+              onChange={handleChange}
+              className="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2"
+              style={{ borderColor: COLORS.PURPLE, outlineColor: COLORS.PURPLE }}
+              required
+            >
+              <option value="Independent business">Independent business</option>
+              <option value="Accountant">Accountant</option>
+            </select>
+          </div>
+          
+          <div className="flex flex-col mb-4">
+            <label className="text-sm font-semibold mb-1" style={{ color: COLORS.NAVY }}>Accounting Software</label>
+            <select
+              name="accountingSoftware"
+              value={formData.accountingSoftware || 'Other'}
+              onChange={handleChange}
+              className="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2"
+              style={{ borderColor: COLORS.PURPLE, outlineColor: COLORS.PURPLE }}
+              required
+            >
+              <option value="Other">Other</option>
+              <option>Xero</option>
+              <option>QuickBooks</option>
+              <option>Sage</option>
+            </select>
+          </div>
+        </div>
+        
+        <div className="mt-8 flex justify-end space-x-4">
+          <button
+            type="button"
+            onClick={() => navigate('dashboard')}
+            className="py-3 px-6 font-medium rounded-full text-gray-700 hover:bg-gray-100 transition-colors"
+            disabled={isSaving}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="py-3 px-6 text-white font-bold rounded-full shadow-lg transition-opacity hover:opacity-90 disabled:opacity-50"
+            style={{ background: `linear-gradient(to right, ${COLORS.PINK}, #ec3e91)` }}
+            disabled={isSaving}
+          >
+            {isSaving ? 'Saving...' : 'Save Changes'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};
+
+
+/**
+ * Handles the selection and update of subscription tiers, including paywall logic.
+ */
+const SubscriptionManagementPage = ({ subscriptionData, updateSubscription, navigate }) => {
+  const [modalOpen, setModalOpen] = useState(false);
+  const [selectedTier, setSelectedTier] = useState(null);
+
+  const currentTier = subscriptionData ? SUBSCRIPTION_TIERS[subscriptionData.tier] : SUBSCRIPTION_TIERS.Starter;
+  
+  const handleSelectTier = (tierName) => {
+    const newTier = SUBSCRIPTION_TIERS[tierName];
+
+    if (newTier.monthlyFee > currentTier.monthlyFee) {
+      // Simulate paywall for UPGRADE
+      setSelectedTier(tierName);
+      setModalOpen(true);
+    } else {
+      // Downgrade or same tier, no paywall
+      updateSubscription(tierName);
+    }
+  };
+
+  const handleConfirmUpgrade = () => {
+    if (selectedTier) {
+      // Payment simulated, update the subscription
+      updateSubscription(selectedTier);
+      setModalOpen(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="p-6 md:p-10 max-w-6xl mx-auto" style={{ backgroundColor: COLORS.LIGHT_BG }}>
+        <div className="flex justify-between items-center mb-8">
+          <h2 className="text-3xl font-extrabold" style={{ color: COLORS.NAVY }}>Subscription Management</h2>
+          <button
+            onClick={() => navigate('dashboard')}
+            className="px-4 py-2 text-sm rounded-full font-medium text-white transition-colors"
+            style={{ backgroundColor: COLORS.PURPLE }}
+          >
+            Back to Dashboard
+          </button>
+        </div>
+
+        <div className="bg-white p-8 rounded-2xl shadow-xl mb-10">
+          <h3 className="text-xl font-bold mb-4" style={{ color: COLORS.NAVY }}>Current Plan: <span style={{ color: COLORS.PURPLE }}>{subscriptionData.tier}</span></h3>
+          <p className="text-gray-600">
+            Monthly Fee: <span className="font-semibold">{formatCurrency(currentTier.monthlyFee)}</span> | 
+            Document Limit: <span className="font-semibold">{currentTier.documentLimit} uploads</span> | 
+            Overage Fee: <span className="font-semibold">{formatCurrency(currentTier.overageFee)} per doc</span>
+          </p>
+        </div>
+
+        <h3 className="text-2xl font-bold mb-6" style={{ color: COLORS.NAVY }}>Choose Your New Tier</h3>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
+          {Object.entries(SUBSCRIPTION_TIERS).map(([tierName, tier]) => {
+            const isCurrent = subscriptionData.tier === tierName;
+            return (
+              <div
+                key={tierName}
+                className={`p-6 rounded-2xl shadow-lg border-4 ${tier.bgColor} transition-transform duration-300 ${isCurrent ? tier.color : 'border-gray-200 hover:scale-[1.02]'}`}
+              >
+                <h4 className="text-2xl font-extrabold mb-2" style={{ color: COLORS.NAVY }}>{tierName}</h4>
+                <p className="text-4xl font-extrabold mb-4" style={{ color: COLORS.PURPLE }}>{formatCurrency(tier.monthlyFee)}<span className="text-base font-medium text-gray-600"> / month</span></p>
+                
+                <ul className="space-y-2 text-sm text-gray-700 mb-6">
+                  <li className="flex items-center">
+                    <span className="mr-2" style={{ color: COLORS.PURPLE }}>✔</span> Up to {tier.documentLimit} document uploads
+                  </li>
+                  <li className="flex items-center">
+                    <span className="mr-2" style={{ color: COLORS.PURPLE }}>✔</span> Overage at {formatCurrency(tier.overageFee)} per document
+                  </li>
+                  <li className="flex items-center">
+                    <span className="mr-2" style={{ color: COLORS.PURPLE }}>✔</span> Dedicated GCS Bucket
+                  </li>
+                </ul>
+
+                <button
+                  onClick={() => handleSelectTier(tierName)}
+                  className={`w-full py-3 px-6 text-white font-bold rounded-full transition-opacity shadow-md ${tier.buttonColor} ${isCurrent ? 'opacity-70 cursor-default' : 'hover:opacity-90'}`}
+                  disabled={isCurrent}
+                >
+                  {isCurrent ? 'Current Plan' : tierName === 'Starter' ? 'Select Plan' : tier.monthlyFee > currentTier.monthlyFee ? `Upgrade for ${formatCurrency(tier.monthlyFee)}` : 'Switch to Plan'}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+      
+      {/* Paywall Confirmation Modal */}
+      <Modal
+        title={`Confirm Upgrade to ${selectedTier} Plan`}
+        message={`The ${selectedTier} plan costs ${formatCurrency(SUBSCRIPTION_TIERS[selectedTier]?.monthlyFee || 0)} per month. By clicking "Confirm Payment," you simulate making the first payment and activating the new tier immediately.`}
+        isOpen={modalOpen}
+        onClose={() => setModalOpen(false)}
+        onConfirm={handleConfirmUpgrade}
+        isConfirming={true}
+      />
+    </>
+  );
+};
+
+// --- Supplier Management Sub-Components (Externalized for stability) ---
+
+const InputField = ({ label, name, value, onChange, disabled }) => (
+    <div className="flex flex-col">
+      <label className="text-xs font-semibold mb-1 text-gray-700">{label}</label>
+      <input
+        type="text"
+        name={name}
+        value={value}
+        onChange={onChange}
+        className="px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-1"
+        style={{ borderColor: COLORS.PURPLE, outlineColor: COLORS.PURPLE }}
+        required
+        disabled={disabled}
+      />
+    </div>
+);
+
+const SupplierEntryForm = ({ isEditingMode = false, manualFormData, handleManualChange, handleManualSubmit, handleCancelEdit, handleUpdateSupplier, isSaving, isFormValid }) => (
+    <form 
+      // Add key to force remount/reset state when switching modes
+      key={isEditingMode ? 'edit-form' : 'add-form'} 
+      onSubmit={isEditingMode ? handleUpdateSupplier : handleManualSubmit} 
+      className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end bg-gray-50 p-4 rounded-lg shadow-inner"
+    >
+      <InputField name="name" label="Supplier Name" value={manualFormData.name} onChange={handleManualChange} disabled={isSaving} />
+      <InputField name="code" label="Supplier Code" value={manualFormData.code} onChange={handleManualChange} disabled={isSaving} />
+      <InputField name="notes" label="Notes" value={manualFormData.notes} onChange={handleManualChange} disabled={isSaving} />
+      
+      <div className="flex space-x-2">
+        {isEditingMode ? (
+          <>
+            <button
+              type="button"
+              onClick={handleCancelEdit}
+              className="flex-1 py-2 px-4 text-sm rounded-full font-medium text-gray-700 hover:bg-gray-200 transition-colors"
+              disabled={isSaving}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="flex-1 py-2 px-4 text-sm rounded-full text-white font-bold transition-opacity disabled:opacity-50"
+              style={{ background: COLORS.PURPLE }}
+              disabled={isSaving || !isFormValid}
+            >
+              {isSaving ? 'Saving...' : 'Save Edit'}
+            </button>
+          </>
+        ) : (
+          <button
+            type="submit"
+            className="w-full py-2 px-4 text-sm rounded-full text-white font-bold transition-opacity hover:opacity-90 disabled:opacity-50"
+            style={{ background: COLORS.NAVY }}
+            disabled={isSaving || !isFormValid}
+          >
+            {isSaving ? 'Adding...' : 'Add Supplier Manually'}
+          </button>
+        )}
+      </div>
+    </form>
+);
+
+
+/**
+ * Handles the management of supplier data (manual entry, bulk upload, edit, delete).
+ */
+const SupplierManagementPage = ({ bucketInfoRef, navigate, bucketData, setModalAlert }) => {
+  const [suppliers, setSuppliers] = useState(bucketData.supplierRecords || []);
+  const [manualFormData, setManualFormData] = useState({ name: '', code: '', notes: '' });
+  const [isSaving, setIsSaving] = useState(false);
+  const [isEditing, setIsEditing] = useState(null); // supplier ID being edited
+  const [showBulkUpload, setShowBulkUpload] = useState(false);
+  const [similarityWarning, setSimilarityWarning] = useState(null);
+
+  // Sync state if bucketData updates externally
+  useEffect(() => {
+    setSuppliers(bucketData.supplierRecords || []);
+  }, [bucketData.supplierRecords]);
+
+  // --- Persistence Handlers ---
+
+  const generateSupplierCsv = useCallback((currentSuppliers) => {
+    // We only need Name, Code, and Notes for the exported CSV
+    const csvRecords = currentSuppliers.map(s => ({
+      'Supplier name': s.name,
+      'Supplier Code': s.code,
+      'Notes': s.notes,
+    }));
+    return arrayToCsv(csvRecords);
+  }, []);
+
+  const saveSuppliersToFirestore = useCallback(async (updatedSuppliers, alertMessage) => {
+    if (!bucketInfoRef) return;
+    setIsSaving(true);
+    
+    // 1. Regenerate CSV data file entry for Client_Data folder
+    const supplierCsvContent = generateSupplierCsv(updatedSuppliers);
+    const updatedSize = (supplierCsvContent.length / 1024).toFixed(1);
+
+    // 2. Find and replace/update the Suppliers.csv file metadata
+    let files = bucketData.files.filter(f => f.name !== 'Suppliers.csv');
+
+    const updatedSupplierFile = {
+      id: generateId(),
+      name: 'Suppliers.csv',
+      folder: 'Client_Data',
+      type: 'csv-data',
+      size: updatedSize,
+      date: Date.now(),
+      // Store the structured data that will power the table
+      data: updatedSuppliers.map(s => ({ 
+        'Supplier name': s.name, 
+        'Supplier Code': s.code, 
+        'Notes': s.notes, 
+        id: s.id // Keep ID in structured data for editing continuity
+      }))
+    };
+    files.push(updatedSupplierFile);
+
+    // 3. Commit to Firestore
+    try {
+      await updateDoc(bucketInfoRef, {
+        supplierRecords: updatedSuppliers,
+        files: files,
+      });
+      setSuppliers(updatedSuppliers); // Update local state after successful commit
+      setModalAlert({ title: 'Success', message: alertMessage });
+    } catch (error) {
+      console.error("Error saving supplier data:", error);
+      setModalAlert({ title: 'Error', message: 'Failed to save supplier data. See console for details.' });
+    } finally {
+      setIsSaving(false);
+    }
+  }, [bucketInfoRef, bucketData.files, generateSupplierCsv, setModalAlert]);
+
+  // --- Validation ---
+
+  const checkSupplierConflicts = useCallback((newSupplier, currentId = null) => {
+    const conflicts = { isDuplicate: false, isSimilar: false };
+
+    // Normalize input strings for comparison
+    const normalize = (str) => String(str).trim().toLowerCase();
+    const newName = normalize(newSupplier.name);
+    const newCode = normalize(newSupplier.code);
+    const newNotes = normalize(newSupplier.notes);
+    
+    const newHash = `${newName}|${newCode}|${newNotes}`;
+
+    for (const s of suppliers) {
+      // Skip checking the record currently being edited
+      if (s.id === currentId) continue;
+      
+      const existingName = normalize(s.name);
+      const existingCode = normalize(s.code);
+      const existingNotes = normalize(s.notes);
+      
+      const existingHash = `${existingName}|${existingCode}|${existingNotes}`;
+
+      // 1. Check for Exact Duplicate (Name, Code, Notes)
+      if (newHash === existingHash) {
+        conflicts.isDuplicate = true;
+        break;
+      }
+      
+      // 2. Check for Similarity (Same Name OR Same Code)
+      if (newName && (newName === existingName)) {
+        conflicts.isSimilar = true;
+      }
+      if (newCode && (newCode === existingCode)) {
+        conflicts.isSimilar = true;
+      }
+    }
+    return conflicts;
+  }, [suppliers]);
+  
+  // --- Manual Entry Handlers (Stabilized with useCallback) ---
+
+  const handleManualChange = useCallback((e) => {
+    const { name, value } = e.target;
+    // This is the crucial fix: directly updating the state object
+    setManualFormData(prev => ({ ...prev, [name]: value }));
+  }, []);
+  
+  const handleManualSubmit = useCallback((e) => {
+    e.preventDefault();
+    
+    const newSupplier = { ...manualFormData, id: generateId() };
+
+    const { isDuplicate, isSimilar } = checkSupplierConflicts(newSupplier);
+
+    if (isDuplicate) {
+      setModalAlert({ title: 'Duplicate Error', message: 'This supplier entry (Name, Code, and Notes) is an exact duplicate of an existing record and cannot be added.' });
+      return;
+    }
+    
+    if (isSimilar && !similarityWarning) {
+      setSimilarityWarning({ type: 'manual', supplier: newSupplier });
+      return;
+    }
+
+    const updatedSuppliers = [...suppliers, newSupplier];
+    saveSuppliersToFirestore(updatedSuppliers, `Manually added supplier: ${newSupplier.name}`);
+    setManualFormData({ name: '', code: '', notes: '' });
+    setSimilarityWarning(null); // Clear warning after successful submission
+  }, [manualFormData, checkSupplierConflicts, similarityWarning, suppliers, saveSuppliersToFirestore, setModalAlert]);
+  
+  // --- Bulk Upload Handlers ---
+  
+  const handleDownloadTemplate = () => {
+      const templateContent = "Supplier name,Supplier Code,Notes\nExample Supplier,EX-001,Regular vendor for office supplies";
+      createCsvBlob(templateContent, 'Supplier_Template.csv');
+  };
+
+  const handleBulkUpload = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const csvText = await file.text();
+    // Using simple split, but robust parsing is recommended for production
+    const rows = csvText.trim().split('\n').map(row => row.split(',').map(c => c.trim().replace(/^"|"$/g, '').replace(/""/g, '"')));
+    const headers = rows[0].map(h => h.trim());
+    
+    const requiredHeaders = ['Supplier name', 'Supplier Code', 'Notes'];
+    if (!requiredHeaders.every(h => headers.includes(h))) {
+      setModalAlert({ 
+        title: 'CSV Format Error', 
+        message: `Bulk CSV must contain the headers: ${requiredHeaders.join(', ')}.` 
+      });
+      return;
+    }
+    
+    const newRecords = [];
+    let duplicatesFound = 0;
+    
+    rows.slice(1).forEach(row => {
+      const record = {
+        name: row[headers.indexOf('Supplier name')] || '',
+        code: row[headers.indexOf('Supplier Code')] || '',
+        notes: row[headers.indexOf('Notes')] || '',
+        id: generateId()
+      };
+      
+      const { isDuplicate } = checkSupplierConflicts(record);
+      
+      if (!isDuplicate) {
+        newRecords.push(record);
+      } else {
+        duplicatesFound++;
+      }
+    });
+
+    if (newRecords.length === 0) {
+      setModalAlert({ title: 'No New Data', message: `No new unique supplier records were found in the CSV. ${duplicatesFound} duplicates were ignored.` });
+      return;
+    }
+    
+    const updatedSuppliers = [...suppliers, ...newRecords];
+    saveSuppliersToFirestore(updatedSuppliers, `Successfully imported ${newRecords.length} new records. ${duplicatesFound} duplicates ignored.`);
+    e.target.value = null; // Reset file input
+    setShowBulkUpload(false);
+  };
+
+  // --- Table Actions (Stabilized with useCallback) ---
+
+  const handleStartEdit = useCallback((supplier) => {
+    setIsEditing(supplier.id);
+    // Setting key is important here to force re-render/reset of the manual form component
+    setManualFormData({ name: supplier.name, code: supplier.code, notes: supplier.notes }); 
+    setSimilarityWarning(null);
+  }, []);
+  
+  const handleCancelEdit = useCallback(() => {
+    setIsEditing(null);
+    setManualFormData({ name: '', code: '', notes: '' });
+    setSimilarityWarning(null);
+  }, []);
+
+  const handleUpdateSupplier = useCallback(() => {
+    const updatedSupplier = { ...manualFormData, id: isEditing };
+    
+    // Check conflicts against all suppliers *excluding* the one currently being edited
+    const { isDuplicate, isSimilar } = checkSupplierConflicts(updatedSupplier, isEditing);
+    
+    if (isDuplicate) {
+      setModalAlert({ title: 'Duplicate Error', message: 'This entry is an exact duplicate of another existing supplier and cannot be saved.' });
+      return;
+    }
+    
+    if (isSimilar && !similarityWarning) {
+      setSimilarityWarning({ type: 'edit', supplier: updatedSupplier });
+      return;
+    }
+    
+    const updatedSuppliers = suppliers.map(s => 
+      s.id === isEditing ? updatedSupplier : s
+    );
+
+    saveSuppliersToFirestore(updatedSuppliers, `Updated supplier: ${updatedSupplier.name}`);
+    handleCancelEdit();
+  }, [manualFormData, isEditing, checkSupplierConflicts, similarityWarning, suppliers, saveSuppliersToFirestore, handleCancelEdit, setModalAlert]);
+
+  const handleDeleteSupplier = useCallback((id) => {
+    const updatedSuppliers = suppliers.filter(s => s.id !== id);
+    saveSuppliersToFirestore(updatedSuppliers, `Supplier deleted.`);
+  }, [suppliers, saveSuppliersToFirestore]);
+
+  const handleProceedWithSimilarity = useCallback(() => {
+    const supplierToSave = similarityWarning.supplier;
+    const isEdit = similarityWarning.type === 'edit';
+
+    if (isEdit) {
+      const updatedSuppliers = suppliers.map(s => 
+        s.id === isEditing ? supplierToSave : s
+      );
+      saveSuppliersToFirestore(updatedSuppliers, `Updated supplier: ${supplierToSave.name} (with similarity warning)`);
+      handleCancelEdit();
+    } else {
+      // Manual add
+      const updatedSuppliers = [...suppliers, supplierToSave];
+      saveSuppliersToFirestore(updatedSuppliers, `Manually added supplier: ${supplierToSave.name} (with similarity warning)`);
+      setManualFormData({ name: '', code: '', notes: '' });
+    }
+    setSimilarityWarning(null);
+  }, [similarityWarning, isEditing, suppliers, saveSuppliersToFirestore, handleCancelEdit]);
+  
+  const isFormValid = manualFormData.name.trim() && manualFormData.code.trim();
+
+  return (
+    <div className="p-6 md:p-10 max-w-7xl mx-auto" style={{ backgroundColor: COLORS.LIGHT_BG }}>
+      <div className="flex justify-between items-center mb-8">
+        <h2 className="text-3xl font-extrabold" style={{ color: COLORS.NAVY }}>Supplier Management</h2>
+        <button
+          onClick={() => navigate('dashboard')}
+          className="px-4 py-2 text-sm rounded-full font-medium text-white transition-colors"
+          style={{ backgroundColor: COLORS.PURPLE }}
+        >
+          Back to Dashboard
+        </button>
+      </div>
+      
+      {/* --- Action Cards: Manual vs. Bulk --- */}
+      <div className="bg-white p-6 rounded-2xl shadow-xl mb-8">
+        <h3 className="text-xl font-bold mb-4" style={{ color: COLORS.NAVY }}>Add New Supplier Data</h3>
+        
+        {/* Bulk Upload Section */}
+        <div className="p-4 border rounded-lg mb-4" style={{ borderColor: COLORS.PINK }}>
+          <button 
+            onClick={() => setShowBulkUpload(prev => !prev)}
+            className="text-sm font-bold flex items-center"
+            style={{ color: COLORS.NAVY }}
+          >
+            <svg className="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
+            {showBulkUpload ? 'Hide Bulk Upload' : 'Bulk CSV Upload'}
+          </button>
+          
+          {showBulkUpload && (
+            <div className="mt-3 p-3 bg-gray-50 rounded-lg">
+              <p className="text-xs text-gray-600 mb-2">Upload a CSV with columns: **Supplier name, Supplier Code, Notes**.</p>
+              <div className="flex items-center space-x-3 mt-2">
+                  <input 
+                    type="file" 
+                    accept=".csv" 
+                    onChange={handleBulkUpload}
+                    disabled={isSaving}
+                    className="text-sm flex-1"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleDownloadTemplate}
+                    className="px-4 py-2 text-xs rounded-full font-medium text-white transition-opacity hover:opacity-90"
+                    style={{ backgroundColor: COLORS.PURPLE }}
+                    disabled={isSaving}
+                  >
+                    Download Example
+                  </button>
+              </div>
+            </div>
+          )}
+        </div>
+        
+        {/* Manual Entry Section */}
+        <h4 className="text-lg font-bold mb-3" style={{ color: COLORS.NAVY }}>Manual Supplier Entry (Line-by-Line)</h4>
+        
+        {/* Pass props and control editing mode */}
+        <SupplierEntryForm 
+            isEditingMode={!!isEditing}
+            manualFormData={manualFormData}
+            handleManualChange={handleManualChange}
+            handleManualSubmit={handleManualSubmit}
+            handleCancelEdit={handleCancelEdit}
+            handleUpdateSupplier={handleUpdateSupplier}
+            isSaving={isSaving}
+            isFormValid={isFormValid}
+        />
+      </div>
+
+      {/* --- Supplier List Table --- */}
+      <div className="bg-white p-6 rounded-2xl shadow-xl">
+        <h3 className="text-xl font-bold mb-4" style={{ color: COLORS.NAVY }}>Existing Suppliers ({suppliers.length})</h3>
+        
+        {suppliers.length === 0 ? (
+          <p className="text-gray-500 italic">No suppliers added yet.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-gray-200">
+              <thead className="bg-gray-50">
+                <tr>
+                  {['Supplier Name', 'Code', 'Notes', 'Actions'].map(header => (
+                    <th key={header} className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                      {header}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="bg-white divide-y divide-gray-200">
+                {suppliers.map(supplier => (
+                  <tr key={supplier.id} className={isEditing === supplier.id ? 'bg-yellow-50' : ''}>
+                    <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">{supplier.name}</td>
+                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{supplier.code}</td>
+                    <td className="px-6 py-4 text-sm text-gray-500 max-w-xs truncate">{supplier.notes}</td>
+                    <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+                      <button 
+                        onClick={() => handleStartEdit(supplier)} 
+                        disabled={isEditing || isSaving}
+                        className="text-indigo-600 hover:text-indigo-900 disabled:opacity-50 mr-3"
+                      >
+                        Edit
+                      </button>
+                      <button 
+                        onClick={() => handleDeleteSupplier(supplier.id)} 
+                        disabled={isEditing || isSaving}
+                        className="text-red-600 hover:text-red-900 disabled:opacity-50"
+                      >
+                        Delete
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+      
+      {/* Similarity Warning Modal */}
+      <Modal
+        title="Similarity Warning"
+        message={`A supplier with the same Name or Code already exists in your records. Are you sure you want to add/save this entry?`}
+        isOpen={!!similarityWarning}
+        onClose={() => setSimilarityWarning(null)}
+        onConfirm={handleProceedWithSimilarity}
+        isConfirming={true}
+      />
+    </div>
+  );
+};
+
+
+// --- Main Application Component ---
+
+const App = () => {
+  const [db, setDb] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [userData, setUserData] = useState(null);
+  const [bucketData, setBucketData] = useState(null);
+  const [selectedFolder, setSelectedFolder] = useState('Import');
+  const [page, setPage] = useState('dashboard'); // 'dashboard', 'upload', 'profile', 'subscription', 'suppliers'
+  const [modalAlert, setModalAlert] = useState(null);
+
+  const navigate = useCallback((newPage) => setPage(newPage), []);
+
+  const bucketPath = useMemo(() => {
+    if (!userId) return null;
+    return `artifacts/${appId}/users/${userId}/userBucketData`;
+  }, [userId]);
+  
+  // Ref for the single document storing all bucket metadata
+  const bucketInfoRef = useMemo(() => db && bucketPath ? doc(db, bucketPath, 'bucketInfo') : null, [db, bucketPath]);
+
+  // --- Auth and DB Setup ---
+  useEffect(() => {
+    const initFirebase = async () => {
+      // 1. Authenticate (Anonymous or Custom Token)
+      try {
+        if (initialAuthToken) {
+          // Check for sign-inWithCustomToken function presence before calling
+          if (typeof signInWithCustomToken === 'function') {
+            await signInWithCustomToken(auth, initialAuthToken);
+          } else {
+            // Fallback if the function isn't imported/available correctly
+            console.warn("signInWithCustomToken not found, using signInAnonymously.");
+            await signInAnonymously(auth);
+          }
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Authentication failed:", error);
+      }
+
+      // 2. Auth State Listener
+      const unsubscribe = onAuthStateChanged(auth, async (user) => {
+        if (user) {
+          setUserId(user.uid);
+          // Set db instance here where we know the user is authenticated
+          setDb(getFirestore(app));
+        } else {
+          setUserId(null);
+          setDb(null);
+        }
+        setIsAuthReady(true);
+      });
+
+      return () => unsubscribe();
+    };
+
+    initFirebase();
+  }, [initialAuthToken]);
+
+  // --- Data Listener and Initialization ---
+  useEffect(() => {
+    // Only proceed if DB and the necessary doc reference are ready
+    if (!db || !isAuthReady || !userId || !bucketInfoRef) return;
+
+    // 1. Set up real-time listener for user data
+    const unsubscribe = onSnapshot(bucketInfoRef, async (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        setBucketData(data);
+        setUserData(data.registrationData);
+        // If data exists, navigate to the dashboard (in case the user was refreshing from the registration page)
+        if (data.isRegistered && page === 'registration') {
+          navigate('dashboard');
+        }
+      } else {
+        // Doc doesn't exist yet, force user to registration if they have a userId
+        if (userId) {
+          setPage('registration');
+        }
+      }
+    }, (error) => {
+      console.error("Firestore Listener Error:", error);
+    });
+
+    return () => unsubscribe();
+  }, [db, isAuthReady, userId, bucketInfoRef, page, navigate]);
+
+  // --- Core Logic ---
+  
+  /**
+   * Generates a unique bucket name and initial data payload.
+   */
+  const generateInitialBucketData = (registrationData) => {
+    const uniqueBucketId = `docvault-${appId}-${userId.substring(0, 8)}-${crypto.randomUUID().substring(0, 4)}`;
+    
+    // -----------------------------------------------------------
+    // INITIAL FILE MOCK DATA
+    // -----------------------------------------------------------
+    const initialFiles = [
+      // Mock files in Import (count toward limit)
+      { id: generateId(), name: 'Receipt_Q1_2024.pdf', folder: 'Import', type: 'pdf', size: 45, date: Date.now() - 86400000 },
+      { id: generateId(), name: 'Invoice_ABC123.jpg', folder: 'Import', type: 'jpg', size: 120, date: Date.now() - 172800000 },
+      { id: generateId(), name: 'Q4_Tax_Report.pdf', folder: 'Import', type: 'pdf', size: 300, date: Date.now() - 259200000 },
+      // Placeholder files in other folders
+      { id: generateId(), name: 'Q4_Statement.pdf', folder: 'Statements', type: 'pdf', size: 150, date: Date.now() - 518400000 },
+      { id: generateId(), name: 'Legal_Agreement.doc', folder: 'Other', type: 'doc', size: 90, date: Date.now() - 604800000 },
+      { id: generateId(), name: 'Contract_2024.pdf', folder: 'INV.CRN', type: 'pdf', size: 110, date: Date.now() - 691200000 },
+    ];
+    
+    // Mock CSV data to simulate the initial Client Data upload (General)
+    const mockClientData = [
+      { name: 'John Doe', reference: 'JD-001', notes: 'Primary Contact' },
+      { name: 'Jane Smith', reference: 'JS-002', notes: 'Secondary Contact' },
+    ];
+    
+    const initialClientProfileFile = {
+      id: generateId(),
+      name: 'Registration_Profile.csv',
+      folder: 'Client_Data',
+      type: 'csv-data',
+      size: 5,
+      date: Date.now(),
+      data: mockClientData // Stored as structured data, not flat CSV string
+    };
+    
+    // Mock Supplier Data file (empty to start)
+    const initialSupplierFile = {
+        id: generateId(),
+        name: 'Suppliers.csv',
+        folder: 'Client_Data',
+        type: 'csv-data',
+        size: 0,
+        date: Date.now(),
+        data: []
+    }
+    // -----------------------------------------------------------
+
+    return {
+      bucketName: uniqueBucketId,
+      uploadCount: 3, // Only Import files count initially
+      files: [...initialFiles, initialClientProfileFile, initialSupplierFile],
+      isRegistered: true,
+      registrationData,
+      subscription: {
+        tier: 'Starter',
+        startDate: Date.now(),
+      },
+      supplierRecords: [], // Separate key for editable supplier table data
+    };
+  };
+  
+  /**
+   * Handles the initial registration form submission.
+   */
+  const handleRegister = async (formData) => {
+    if (!bucketInfoRef) return console.error("Database not ready.");
+
+    const initialData = generateInitialBucketData(formData);
+    
+    try {
+      await setDoc(bucketInfoRef, initialData);
+      setBucketData(initialData);
+      setUserData(formData);
+      navigate('dashboard');
+      setModalAlert({
+        title: 'Account Created & Subscribed!',
+        message: `Welcome aboard, ${formData.name}! Your dedicated vault (${initialData.bucketName}) is ready. We've set up your ${initialData.subscription.tier} tier subscription for ${formatCurrency(SUBSCRIPTION_TIERS.Starter.monthlyFee)}/month.`,
+      });
+    } catch (e) {
+      console.error("Error creating initial data:", e);
+      setModalAlert({
+        title: 'Registration Failed',
+        message: 'Could not set up your initial vault data. Please check the console for details.',
+      });
+    }
+  };
+
+  /**
+   * Handles file upload and updates usage counter.
+   */
+  const handleUploadFile = async (file) => {
+    if (!bucketInfoRef) return console.error("Database not ready.");
+    
+    const fileExtension = file.name.split('.').pop().toLowerCase();
+    
+    if (fileExtension === 'csv') {
+      // Handle CSV Upload (to Client_Data)
+      await handleCsvUpload(file);
+      return;
+    }
+
+    // Handle PDF/JPG Upload (to Import) - Counts toward limit
+    const newFile = {
+      id: generateId(),
+      name: file.name,
+      folder: 'Import',
+      type: fileExtension,
+      size: (file.size / 1024).toFixed(1), // Size in KB
+      date: Date.now(),
+    };
+
+    const newCount = bucketData.uploadCount + 1;
+    const newFiles = [...bucketData.files, newFile];
+
+    try {
+      await updateDoc(bucketInfoRef, {
+        uploadCount: newCount,
+        files: newFiles,
+      });
+      setModalAlert({ title: 'Upload Successful', message: `${file.name} uploaded to Import. Document count updated.` });
+    } catch (e) {
+      console.error("Error uploading file:", e);
+      setModalAlert({ title: 'Upload Failed', message: 'Could not upload file metadata.' });
+    }
+  };
+
+  /**
+   * Handles CSV upload specifically for Client_Data
+   */
+  const handleCsvUpload = async (file) => {
+    // 1. Simulate parsing CSV
+    const csvText = await file.text();
+    const rows = csvText.trim().split('\n').map(row => row.split(',').map(c => c.trim().replace(/^"|"$/g, '').replace(/""/g, '"'))); // Added robust parsing
+    const headers = rows[0].map(h => h.trim().replace(/[^a-zA-Z0-9]/g, '')); // Sanitize headers
+    const requiredHeaders = ['Name', 'Reference', 'Notes'];
+    
+    if (!requiredHeaders.every(h => headers.includes(h))) {
+      setModalAlert({ 
+        title: 'CSV Format Error', 
+        message: `CSV must contain the headers: ${requiredHeaders.join(', ')}.` 
+      });
+      return;
+    }
+    
+    // 2. Map data
+    const dataRecords = rows.slice(1).map(row => {
+      const record = {};
+      headers.forEach((header, index) => {
+        // Use sanitized header name as key
+        record[header] = row[index] || '';
+      });
+      return record;
+    });
+
+    // 3. Create the new Client_Data file entry
+    const newFile = {
+      id: generateId(),
+      name: file.name,
+      folder: 'Client_Data',
+      type: 'csv-data',
+      size: (file.size / 1024).toFixed(1),
+      date: Date.now(),
+      data: dataRecords // Stored as structured data array
+    };
+    
+    const newFiles = [...bucketData.files.filter(f => f.name !== file.name), newFile]; // Replace if name exists
+
+    try {
+      // NOTE: CSV upload does NOT count toward the document limit.
+      await updateDoc(bucketInfoRef, {
+        files: newFiles,
+      });
+      setModalAlert({ title: 'CSV Upload Successful', message: `${file.name} uploaded to Client_Data with ${dataRecords.length} records.` });
+    } catch (e) {
+      console.error("Error uploading CSV data:", e);
+      setModalAlert({ title: 'CSV Upload Failed', message: 'Could not save CSV data metadata.' });
+    }
+  };
+  
+  /**
+   * Handles simulated file download.
+   */
+  const handleDownload = (file) => {
+    // For CSV data files, download the structured data as a CSV blob
+    if (file.type === 'csv-data' && Array.isArray(file.data)) {
+        // Check if data array contains objects (like supplierRecords or client data)
+        if (file.data.length > 0 && typeof file.data[0] === 'object') {
+            const csvContent = arrayToCsv(file.data);
+            createCsvBlob(csvContent, file.name);
+            return;
+        }
+    }
+    
+    // Default download for other files (mock metadata)
+    const content = `--- Simulated GCS Download ---\nFile Name: ${file.name}\nFolder: ${file.folder}\nType: ${file.type}\nSize: ${file.size} KB\nDate Uploaded: ${new Date(file.date).toLocaleDateString()}\n--- Metadata Only ---`;
+    
+    // Simulate file creation and download
+    createCsvBlob(content, file.name);
+  };
+  
+  /**
+   * Updates user registration data and regenerates the Client_Data CSV record.
+   */
+  const updateProfile = async (newProfileData) => {
+    if (!bucketInfoRef) throw new Error("Database not ready.");
+    
+    // 1. Prepare structured profile data for Firestore update
+    const profileRecord = [{
+      name: newProfileData.name,
+      businessName: newProfileData.businessName,
+      address: newProfileData.address,
+      businessType: newProfileData.businessType,
+      role: newProfileData.role,
+      accountingSoftware: newProfileData.accountingSoftware
+    }];
+    
+    // 2. Generate CSV content to simulate size update
+    const csvContent = arrayToCsv(profileRecord);
+
+    // 3. Find the existing registration profile file entry
+    let files = bucketData.files.filter(f => f.name !== 'Registration_Profile.csv');
+
+    // 4. Create the updated Client_Data file entry
+    const updatedClientProfile = {
+      id: generateId(),
+      name: 'Registration_Profile.csv',
+      folder: 'Client_Data',
+      type: 'csv-data',
+      size: (csvContent.length / 1024).toFixed(1), // Simulating new size
+      date: Date.now(),
+      data: profileRecord
+    };
+    
+    files.push(updatedClientProfile);
+
+    // 5. Update Firestore
+    await updateDoc(bucketInfoRef, {
+      registrationData: newProfileData,
+      files: files,
+    });
+    setModalAlert({ title: 'Profile Updated', message: 'Your client profile has been updated, and the Registration_Profile.csv file was regenerated.' });
+  };
+  
+  /**
+   * Updates the user's subscription tier.
+   */
+  const updateSubscription = async (newTierName) => {
+    if (!bucketInfoRef) return console.error("Database not ready.");
+
+    const newSubscription = {
+      tier: newTierName,
+      startDate: Date.now(),
+    };
+    
+    try {
+      await updateDoc(bucketInfoRef, {
+        subscription: newSubscription,
+      });
+      setModalAlert({ title: 'Subscription Updated', message: `Your plan has been successfully changed to ${newTierName}.` });
+    } catch (e) {
+      console.error("Error updating subscription:", e);
+      setModalAlert({ title: 'Subscription Update Failed', message: 'Could not update your subscription tier.' });
+    }
+  };
+
+  // --- Derived State & Calculations ---
+  const currentTier = bucketData?.subscription?.tier ? SUBSCRIPTION_TIERS[bucketData.subscription.tier] : SUBSCRIPTION_TIERS.Starter;
+  const currentCount = bucketData?.uploadCount || 0;
+  const documentLimit = currentTier.documentLimit;
+  const overageDocs = Math.max(0, currentCount - documentLimit);
+  const estimatedOverage = overageDocs * currentTier.overageFee;
+
+  // --- Renderer ---
+
+  if (!isAuthReady) {
+    return (
+      <div className="flex items-center justify-center min-h-screen" style={{ backgroundColor: COLORS.LIGHT_BG }}>
+        <p className="text-xl font-medium" style={{ color: COLORS.NAVY }}>Loading authentication...</p>
+      </div>
+    );
+  }
+
+  // If user is authenticated but bucket data doesn't exist, show registration
+  if (!bucketData && userId) {
+    return <RegistrationPage userId={userId} handleRegister={handleRegister} />;
+  }
+  
+  // If user is not authenticated or not registered, show a general auth/loading screen
+  if (!userId || !userData) {
+     return (
+      <div className="flex items-center justify-center min-h-screen" style={{ backgroundColor: COLORS.LIGHT_BG }}>
+        <p className="text-xl font-medium" style={{ color: COLORS.NAVY }}>Initializing secure connection...</p>
+      </div>
+    );
+  }
+
+  // Handle page routing
+  let ContentComponent;
+  switch (page) {
+    case 'upload':
+      ContentComponent = () => <UploadPage handleUploadFile={handleUploadFile} navigate={navigate} />;
+      break;
+    case 'profile':
+      ContentComponent = () => <ProfileManagementPage profileData={userData} updateProfile={updateProfile} navigate={navigate} />;
+      break;
+    case 'subscription':
+      ContentComponent = () => <SubscriptionManagementPage subscriptionData={bucketData.subscription} updateSubscription={updateSubscription} navigate={navigate} />;
+      break;
+    case 'suppliers':
+      ContentComponent = () => <SupplierManagementPage 
+        bucketInfoRef={bucketInfoRef} 
+        navigate={navigate} 
+        bucketData={bucketData} 
+        setModalAlert={setModalAlert}
+      />;
+      break;
+    case 'dashboard':
+    default:
+      ContentComponent = () => (
+        <Dashboard
+          userData={userData}
+          bucketData={bucketData}
+          currentTier={currentTier}
+          currentCount={currentCount}
+          overageDocs={overageDocs}
+          estimatedOverage={estimatedOverage}
+          selectedFolder={selectedFolder}
+          setSelectedFolder={setSelectedFolder}
+          handleDownload={handleDownload}
+          navigate={navigate}
+          bucketInfoRef={bucketInfoRef}
+          setModalAlert={setModalAlert}
+        />
+      );
+      break;
+  }
+
+  return (
+    <div style={{ backgroundColor: COLORS.LIGHT_BG, minHeight: '100vh' }}>
+      <Header userId={userId} userData={userData} navigate={navigate} />
+      <main className="container mx-auto px-4 py-8">
+        <ContentComponent />
+      </main>
+      <Modal
+        title={modalAlert?.title || ''}
+        message={modalAlert?.message || ''}
+        isOpen={!!modalAlert}
+        onClose={() => setModalAlert(null)}
+      />
+    </div>
+  );
+};
+
+// --- Sub-Components for App ---
+
+const Header = ({ userId, userData, navigate }) => {
+  return (
+    <header className="shadow-lg p-4 sticky top-0 z-10" style={{ backgroundColor: '#ffffff' }}>
+      <div className="container mx-auto flex flex-col md:flex-row justify-between items-center space-y-3 md:space-y-0">
+        <div className="flex items-center space-x-3">
+          <svg className="w-8 h-8" style={{ color: COLORS.NAVY }} fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10m0-10l-8-4"></path>
+          </svg>
+          <h1 className="text-xl font-extrabold tracking-tight" style={{ color: COLORS.NAVY }}>
+            SECURE VAULT
+          </h1>
+        </div>
+        
+        <nav className="flex items-center space-x-4">
+          <span className="text-sm text-gray-500 hidden sm:inline">
+            User: {userId ? userId.substring(0, 8) : '...'}
+          </span>
+          <button onClick={() => navigate('dashboard')} className="text-sm font-medium hover:text-gray-600" style={{ color: COLORS.PURPLE }}>
+            Dashboard
+          </button>
+          <button onClick={() => navigate('profile')} className="text-sm font-medium hover:text-gray-600" style={{ color: COLORS.PURPLE }}>
+            Profile
+          </button>
+          <button onClick={() => navigate('suppliers')} className="text-sm font-medium hover:text-gray-600" style={{ color: COLORS.PURPLE }}>
+            Suppliers
+          </button>
+          <button onClick={() => navigate('subscription')} className="text-sm font-medium hover:text-gray-600" style={{ color: COLORS.PURPLE }}>
+            Subscription
+          </button>
+        </nav>
+      </div>
+    </header>
+  );
+};
+
+const Dashboard = ({ 
+  userData, 
+  bucketData, 
+  currentTier, 
+  currentCount, 
+  overageDocs, 
+  estimatedOverage, 
+  selectedFolder, 
+  setSelectedFolder, 
+  handleDownload,
+  navigate,
+  bucketInfoRef,
+  setModalAlert
+}) => {
+  
+  // --- Data Export Logic ---
+  const handleExport = async (type) => {
+    if (!bucketInfoRef) return console.error("Database not ready.");
+    
+    const now = new Date().toISOString().substring(0, 10);
+    let fileName = '';
+    let folder = '';
+    let content = '';
+
+    if (type === 'all-time') {
+      fileName = `AllTimeLoadData_${now}_Export.csv`;
+      folder = 'INV.CRN';
+      // Headers for all files (documents + structured data)
+      const headers = ['File_Name', 'Folder', 'Type', 'Size_KB', 'Date_Uploaded', 'Client_Records_Count'];
+      const rows = bucketData.files.map(f => [
+        `"${f.name}"`, // Quote name in case of commas
+        f.folder,
+        f.type,
+        f.size,
+        new Date(f.date).toISOString(),
+        f.type === 'csv-data' && Array.isArray(f.data) ? f.data.length : 'N/A'
+      ].join(','));
+      
+      content = [headers.join(','), ...rows].join('\n');
+      
+      // Simulate PDF for the all-time report
+      setModalAlert({ 
+        title: 'Export Complete', 
+        message: `The All-Time Load Data file has been generated. Select the export format to download it locally, and the file metadata has been stored in the ${folder} folder.` 
+      });
+
+    } else if (type === 'upload-data') {
+      fileName = `UploadData_FirstProcessed_${now}.csv`;
+      folder = 'Other';
+      
+      // Filter for raw documents in Import folder
+      const importFiles = bucketData.files.filter(f => f.folder === 'Import' && f.type !== 'csv-data');
+
+      const headers = ['File_Name', 'Type', 'Size_KB', 'Upload_Date'];
+      const rows = importFiles.map(f => [
+        `"${f.name}"`,
+        f.type,
+        f.size,
+        new Date(f.date).toISOString()
+      ].join(','));
+      
+      content = [headers.join(','), ...rows].join('\n');
+      
+      // Simulate download immediately
+      createCsvBlob(content, fileName);
+      setModalAlert({ 
+        title: 'Export Complete', 
+        message: `The Upload Data CSV has been generated and downloaded. File metadata stored in the ${folder} folder.` 
+      });
+    }
+    
+    // Add the exported file to Firestore (if not immediate download like 'upload-data')
+    if (type === 'all-time') {
+      const newExportFile = {
+        id: generateId(),
+        name: fileName,
+        folder: folder,
+        type: type === 'all-time' ? 'csv/pdf-export' : 'csv-export',
+        size: (content.length / 1024).toFixed(1),
+        date: Date.now(),
+      };
+      
+      await updateDoc(bucketInfoRef, {
+        files: [...bucketData.files, newExportFile],
+      });
+    }
+  };
+
+
+  return (
+    <div className="space-y-8">
+      <h2 className="text-3xl font-extrabold" style={{ color: COLORS.NAVY }}>
+        Welcome, {userData.name}
+      </h2>
+      <p className="text-sm text-gray-500">GCS Bucket ID: <span className="font-mono text-xs text-gray-700">{bucketData.bucketName}</span></p>
+
+      {/* --- Top Card Row: Status and CTA --- */}
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
+        
+        {/* Profile Card (Edit Link) */}
+        <div className="bg-white p-5 rounded-xl shadow-md flex justify-between items-center col-span-1">
+          <div>
+            <p className="text-sm font-semibold text-gray-500">Profile</p>
+            <h3 className="text-lg font-bold" style={{ color: COLORS.DARK_TEXT }}>{userData.businessName}</h3>
+            <p className="text-xs text-gray-500">{userData.businessType}</p>
+          </div>
+          <button 
+            onClick={() => navigate('profile')}
+            className="px-4 py-2 text-xs rounded-full font-medium text-white transition-opacity hover:opacity-90"
+            style={{ backgroundColor: COLORS.PURPLE }}
+          >
+            Edit Info
+          </button>
+        </div>
+        
+        {/* Supplier Data Card (New Link) */}
+        <div className="bg-white p-5 rounded-xl shadow-md flex justify-between items-center col-span-1">
+          <div>
+            <p className="text-sm font-semibold text-gray-500">Supplier Records</p>
+            <h3 className="text-lg font-bold" style={{ color: COLORS.DARK_TEXT }}>{bucketData.supplierRecords?.length || 0} Suppliers</h3>
+            <p className="text-xs text-gray-500">Manage vendor data</p>
+          </div>
+          <button 
+            onClick={() => navigate('suppliers')}
+            className="px-4 py-2 text-xs rounded-full font-medium text-white transition-opacity hover:opacity-90"
+            style={{ backgroundColor: COLORS.PURPLE }}
+          >
+            Manage
+          </button>
+        </div>
+
+
+        {/* Billing/Usage Card */}
+        <div className="bg-white p-5 rounded-xl shadow-md col-span-2 grid grid-cols-2 gap-4">
+          <div>
+            <p className="text-sm font-semibold text-gray-500">Documents Uploaded</p>
+            <h3 className="text-xl font-bold" style={{ color: COLORS.NAVY }}>
+              {currentCount} / {currentTier.documentLimit}
+            </h3>
+            <p className="text-xs text-gray-500">Tier: {bucketData.subscription.tier} ({formatCurrency(currentTier.monthlyFee)}/mo)</p>
+          </div>
+          <div>
+            <p className="text-sm font-semibold text-gray-500">Estimated Overage</p>
+            <h3 className={`text-xl font-bold ${overageDocs > 0 ? 'text-red-600' : 'text-green-600'}`}>
+              {formatCurrency(estimatedOverage)}
+            </h3>
+            <p className="text-xs text-gray-500">{overageDocs} docs over limit</p>
+          </div>
+        </div>
+      </div>
+      
+      {/* --- Data Export Section --- */}
+      <div className="bg-white p-6 rounded-xl shadow-xl">
+        <h3 className="text-2xl font-bold mb-4" style={{ color: COLORS.NAVY }}>Data Exports</h3>
+        <p className="text-gray-600 mb-4">Generate specialized data reports that simulate being placed into your GCS folders.</p>
+        
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          
+          {/* Upload CTA Card */}
+          <div className="p-4 rounded-lg border text-center" style={{ borderColor: COLORS.NAVY, backgroundColor: COLORS.LIGHT_BG }}>
+            <p className="text-sm font-semibold text-gray-500">New Documents</p>
+            <button
+              onClick={() => navigate('upload')}
+              className="w-full mt-2 py-2 px-4 text-white font-bold rounded-full transition-opacity hover:opacity-90"
+              style={{ background: `linear-gradient(to right, ${COLORS.PINK}, #ec3e91)` }}
+            >
+              Upload New File
+            </button>
+          </div>
+          
+          {/* All Time Load Data (INV.CRN) */}
+          <div className="p-4 rounded-lg border" style={{ borderColor: COLORS.PURPLE, backgroundColor: COLORS.LIGHT_BG }}>
+            <p className="font-semibold" style={{ color: COLORS.NAVY }}>All Time Load Data Report</p>
+            <p className="text-sm text-gray-600 mb-3">Compiles all file and client data uploaded since inception. Stored in: **INV.CRN**</p>
+            <button 
+              onClick={() => handleExport('all-time', 'csv')}
+              className="px-4 py-2 text-sm rounded-full font-medium text-white transition-opacity hover:opacity-90 mr-2"
+              style={{ backgroundColor: COLORS.PURPLE }}
+            >
+              Export as CSV
+            </button>
+             <button 
+              onClick={() => handleExport('all-time', 'pdf')}
+              className="px-4 py-2 text-sm rounded-full font-medium text-white transition-opacity hover:opacity-90"
+              style={{ background: COLORS.PINK }}
+            >
+              Simulate PDF Export
+            </button>
+          </div>
+          
+          {/* Upload Data (Other) */}
+          <div className="p-4 rounded-lg border" style={{ borderColor: COLORS.PURPLE, backgroundColor: COLORS.LIGHT_BG }}>
+            <p className="font-semibold" style={{ color: COLORS.NAVY }}>Upload Data CSV</p>
+            <p className="text-sm text-gray-600 mb-3">Lists raw documents from the 'Import' folder for first-time processing. Stored in: **Other**</p>
+            <button 
+              onClick={() => handleExport('upload-data', 'csv')}
+              className="px-4 py-2 text-sm rounded-full font-medium text-white transition-opacity hover:opacity-90"
+              style={{ backgroundColor: COLORS.NAVY }}
+            >
+              Export as CSV
+            </button>
+          </div>
+        </div>
+      </div>
+
+
+      {/* --- File Viewer Section --- */}
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
+        
+        {/* Folder Navigation */}
+        <div className="md:col-span-3">
+          <h3 className="text-xl font-bold mb-4" style={{ color: COLORS.NAVY }}>Vault Folders</h3>
+          <nav className="bg-white p-4 rounded-xl shadow-xl space-y-2">
+            {FOLDERS.map(folder => (
+              <button
+                key={folder}
+                onClick={() => setSelectedFolder(folder)}
+                className={`w-full text-left py-3 px-4 rounded-lg font-medium transition-colors flex justify-between items-center ${
+                  selectedFolder === folder
+                    ? 'text-white shadow-md'
+                    : 'text-gray-700 hover:bg-gray-100'
+                }`}
+                style={{ 
+                  backgroundColor: selectedFolder === folder ? COLORS.PURPLE : 'transparent',
+                }}
+              >
+                {folder}
+              </button>
+            ))}
+          </nav>
+        </div>
+
+        {/* File List Viewer */}
+        <div className="md:col-span-9">
+          <FileList files={bucketData.files} selectedFolder={selectedFolder} handleDownload={handleDownload} />
+        </div>
+      </div>
+    </div>
+  );
+};
+
+
+const UploadPage = ({ handleUploadFile, navigate }) => {
+  const [file, setFile] = useState(null);
+  const [isUploading, setIsUploading] = useState(false);
+
+  const onFileChange = (e) => {
+    const uploadedFile = e.target.files[0];
+    if (uploadedFile) {
+      setFile(uploadedFile);
+    }
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!file) {
+      console.error("No file selected.");
+      return;
+    }
+
+
+    setIsUploading(true);
+    try {
+      await handleUploadFile(file);
+      setFile(null); // Clear file input
+      navigate('dashboard');
+    } catch (e) {
+      console.error("Upload error:", e);
+    } finally {
+      setIsUploading(false);
+    }
+  };
+  
+  const allowedTypes = ".pdf, .jpg, .jpeg, .csv";
+
+  return (
+    <div className="max-w-3xl mx-auto p-6 md:p-10 bg-white rounded-2xl shadow-xl">
+      <h2 className="text-3xl font-extrabold mb-8 text-center" style={{ color: COLORS.NAVY }}>Upload New Document</h2>
+
+      <form onSubmit={handleSubmit} className="space-y-6">
+        <div 
+          className="border-4 border-dashed p-10 rounded-xl text-center cursor-pointer hover:border-solid transition-all"
+          style={{ borderColor: COLORS.PURPLE, backgroundColor: COLORS.LIGHT_BG }}
+          onClick={() => document.getElementById('file-upload').click()}
+        >
+          <svg className="w-12 h-12 mx-auto mb-3" style={{ color: COLORS.PURPLE }} fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"></path>
+          </svg>
+          <p className="font-semibold text-gray-700">Click to browse or drag and drop</p>
+          <p className="text-sm text-gray-500 mt-1">PDF, JPG (Import folder count toward limit) or CSV (Client Data folder)</p>
+          
+          <input 
+            type="file" 
+            id="file-upload" 
+            className="hidden" 
+            onChange={onFileChange}
+            accept={allowedTypes}
+            required
+            disabled={isUploading}
+          />
+        </div>
+
+        {file && (
+          <div className="p-4 border rounded-lg flex justify-between items-center" style={{ borderColor: COLORS.PINK, backgroundColor: '#fff0f5' }}>
+            <span className="font-medium" style={{ color: COLORS.NAVY }}>Selected File: {file.name} ({(file.size / 1024).toFixed(1)} KB)</span>
+          </div>
+        )}
+
+        <div className="flex justify-between space-x-4">
+          <button
+            type="button"
+            onClick={() => navigate('dashboard')}
+            className="flex-1 py-3 px-6 font-medium rounded-full text-gray-700 hover:bg-gray-100 transition-colors"
+            disabled={isUploading}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="flex-1 py-3 px-6 text-white font-bold rounded-full shadow-lg transition-opacity hover:opacity-90 disabled:opacity-50"
+            style={{ background: `linear-gradient(to right, ${COLORS.PINK}, #ec3e91)` }}
+            disabled={isUploading || !file}
+          >
+            {isUploading ? 'Uploading...' : 'Upload File'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};
+
+
+export default App;
